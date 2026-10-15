@@ -40,7 +40,7 @@ var FutureAPIWhitelist = {
     //   - Short code: "metatronstuff" (matches any library prefix)
     // =========================================================================
     FILE_DIRS: [
-        "metatronstuff", "ORIGINALCONTENT_MP3S", "ORIGINALCONTENT_IMGS", "ORIGINALCONTENT_ANSI", "ORIGINALCONTENT_FUTURETEXTFILES"  // Main File Library - METATRONSTUFF directory
+        "metatronstuff", "ORIGINALCONTENT_MP3S", "ORIGINALCONTENT_IMGS", "ORIGINALCONTENT_ANSI", "ORIGINALCONTENT_FUTURETEXTFILES", "memes"  // Main: METATRONSTUFF, MEMES (Stupid Memes); OriginalContent dirs
     ],
 
 
