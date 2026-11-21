@@ -1164,6 +1164,11 @@ function JSONdb (fileName, scope) {
 	
 	/* send data packet to a client */
 	function send_packet(client,func,oper,location,data) {
+		/* IDENTITY (mods/load/chat_identity.js): a connection redirected to
+		   its name@origin mailbox asked for another location; hand updates
+		   back under the one it knows */
+		if(client.locAlias && client.locAlias[location] !== undefined)
+			location = client.locAlias[location];
 		var packet = {
 			scope:scope,
 			func:func,

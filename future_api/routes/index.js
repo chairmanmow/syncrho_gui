@@ -20,6 +20,7 @@ function get_routes(ctx) {
 	load(base + "wallet.js");
 	load(base + "points.js");
 	load(base + "ddial.js");
+	load(base + "snooze.js");
 
 	var routes = [];
 
@@ -76,6 +77,11 @@ function get_routes(ctx) {
 	// ddial.js defines make_ddial_route(ctx)
 	if (typeof make_ddial_route === "function") {
 		routes.push(make_ddial_route(ctx));
+	}
+
+	// snooze.js defines make_snooze_route(ctx)
+	if (typeof make_snooze_route === "function") {
+		routes.push(make_snooze_route(ctx));
 	}
 
 	return routes;

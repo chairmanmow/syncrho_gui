@@ -481,6 +481,106 @@ function getLibDetails(libName) {
 }
 
 // =========================================================================
+// DELETE OPERATION - Remove a file from a whitelisted directory
+// =========================================================================
+
+// Options:
+//   dirCode  - whitelisted directory code (required)
+//   filename - name within the directory, no path characters (required)
+// Removes the filebase entry and the file on disk. A file on disk with no
+// filebase entry (orphan) is removed too, so cleanup after a failed commit
+// works the same way.
+function deleteFile(options) {
+	if (!options || !options.dirCode) {
+		return { success: false, error: "dirCode is required" };
+	}
+	if (!isSafeFilename(options.filename)) {
+		return { success: false, error: "invalid filename - cannot contain path characters" };
+	}
+	if (!whitelist) {
+		return { success: false, error: "whitelist not loaded - DELETE operations disabled" };
+	}
+
+	var dirCode = String(options.dirCode);
+	var filename = String(options.filename).trim();
+
+	if (!whitelist.isDirWhitelisted(dirCode)) {
+		return {
+			success: false,
+			error: "directory '" + dirCode + "' is not whitelisted for deletes",
+			allowedDirs: whitelist.getWhitelistedDirs()
+		};
+	}
+	var dir = findDir(dirCode);
+	if (!dir) {
+		return { success: false, error: "directory not found: " + dirCode };
+	}
+	// findDir is fuzzy; the resolved directory must be whitelisted too
+	if (!whitelist.isDirWhitelisted(dir.code)) {
+		return {
+			success: false,
+			error: "directory '" + dirCode + "' resolved to '" + dir.code + "', which is not whitelisted for deletes",
+			allowedDirs: whitelist.getWhitelistedDirs()
+		};
+	}
+
+	var filePath = dir.path + filename;
+	var result = {
+		success: false,
+		dirCode: dir.code,
+		filename: filename,
+		removedFromFilebase: false,
+		removedFromDisk: false
+	};
+
+	var fb;
+	try {
+		fb = new FileBase(dir.code);
+		if (!fb.open()) {
+			return { success: false, error: "failed to open filebase: " + fb.error };
+		}
+	} catch (e) {
+		return { success: false, error: "exception opening filebase: " + String(e) };
+	}
+
+	var existed = false;
+	try {
+		existed = !!fb.get(filename);
+		if (existed) {
+			// remove(name, true) also deletes the file; it throws if unlink fails
+			if (fb.remove(filename, file_exists(filePath))) {
+				result.removedFromFilebase = true;
+				result.removedFromDisk = !file_exists(filePath);
+			} else {
+				result.error = "filebase remove failed: " + fb.last_error;
+			}
+		}
+	} catch (e) {
+		result.error = "exception removing file: " + String(e);
+	}
+	try { fb.close(); } catch (e2) {}
+
+	// Orphan on disk (no filebase entry, or the entry went but the file stayed)
+	if (file_exists(filePath)) {
+		if (file_remove(filePath)) {
+			result.removedFromDisk = true;
+			if (result.error && result.removedFromFilebase) delete result.error;
+		} else if (!result.error) {
+			result.error = "failed to remove file from disk: " + filePath;
+		}
+	}
+
+	if (!existed && !result.removedFromDisk && !result.error) {
+		result.error = "file not found: " + filename;
+		result.notFound = true;
+		return result;
+	}
+
+	result.success = !result.error;
+	return result;
+}
+
+// =========================================================================
 // CREATE OPERATIONS - Add a file to a whitelisted directory
 // =========================================================================
 
@@ -492,11 +592,16 @@ function getWritableDirs() {
 	for (var i = 0; i < codes.length; i++) {
 		var dir = findDir(codes[i]);
 		if (dir) {
+			var policy = whitelist.getDirPolicy(dir.code);
 			result.push({
 				code: dir.code,
 				name: dir.name,
 				libName: dir.lib_name,
-				path: dir.path
+				path: dir.path,
+				maxSize: policy.maxSize,
+				staging: !!policy.staging,
+				ttlHours: policy.staging ? policy.ttlHours : 0,
+				publicUrl: policy.publicUrl || null
 			});
 		}
 	}
@@ -507,8 +612,24 @@ function getWritableDirs() {
 // STAGED UPLOAD OPERATIONS
 // =========================================================================
 
+// Default cap; whitelist FILE_DIR_POLICY raises it per directory (media_staging: 64 MiB).
 var MAX_UPLOAD_SIZE = 16 * 1024 * 1024;
-var MAX_UPLOAD_CHUNK_BYTES = 256 * 1024;
+// Decoded bytes per chunk. The base64 line must fit the JSON service's
+// Socket.prototype.max_recv (raised to 2 MiB in mods/my-json-service.js).
+var MAX_UPLOAD_CHUNK_BYTES = 1024 * 1024;
+
+function uploadLimitFor(dirCode) {
+	if (!whitelist || typeof whitelist.getDirPolicy !== "function") return MAX_UPLOAD_SIZE;
+	var policy = whitelist.getDirPolicy(dirCode);
+	return (policy && policy.maxSize > 0) ? policy.maxSize : MAX_UPLOAD_SIZE;
+}
+
+function publicUrlFor(dirCode, filename) {
+	if (!whitelist || typeof whitelist.getDirPolicy !== "function") return null;
+	var policy = whitelist.getDirPolicy(dirCode);
+	if (!policy || !policy.publicUrl) return null;
+	return policy.publicUrl + encodeURIComponent(filename);
+}
 
 function getUploadStageDir() {
 	return ensureTrailingSlash(system.temp_dir || js.exec_dir || ".") + "future_api_uploads/";
@@ -673,13 +794,6 @@ function initUpload(options) {
 	if (totalSize < 0) {
 		return { success: false, error: "size must be zero or greater" };
 	}
-	if (totalSize > MAX_UPLOAD_SIZE) {
-		return {
-			success: false,
-			error: "size exceeds maximum upload size",
-			maxSize: MAX_UPLOAD_SIZE
-		};
-	}
 	if (filename.length > 64) {
 		return { success: false, error: "filename too long (max 64 chars)" };
 	}
@@ -710,6 +824,16 @@ function initUpload(options) {
 	var dir = findDir(dirCode);
 	if (!dir) {
 		return { success: false, error: "directory not found: " + dirCode };
+	}
+
+	var maxSize = uploadLimitFor(dir.code);
+	if (totalSize > maxSize) {
+		return {
+			success: false,
+			error: "size exceeds maximum upload size for this directory",
+			maxSize: maxSize,
+			dirCode: dir.code
+		};
 	}
 
 	var destPath = dir.path + filename;
@@ -792,8 +916,9 @@ function initUpload(options) {
 	return {
 		success: true,
 		upload: getUploadStateSummary(state, false),
+		url: publicUrlFor(dir.code, filename),
 		limits: {
-			maxSize: MAX_UPLOAD_SIZE,
+			maxSize: maxSize,
 			maxChunkBytes: MAX_UPLOAD_CHUNK_BYTES
 		}
 	};
@@ -1060,7 +1185,8 @@ function commitUpload(options) {
 		uploadId: uploadId,
 		indexedWith: "FileBase.add",
 		upload: getUploadStateSummary(state, true),
-		file: addResult
+		file: addResult,
+		url: publicUrlFor(state.dirCode, state.filename)
 	};
 }
 
@@ -1453,9 +1579,16 @@ function match(packet) {
 	var loc = String(packet.location || "");
 	var oper = String(packet.oper || "").toUpperCase();
 
+	// DELETE operations (files/delete, files/dir/{code}/delete)
+	if (oper === "DELETE" || oper === "REMOVE") {
+		return loc === "files/delete" ||
+		       (loc.indexOf("files/dir/") === 0 && /\/delete$/.test(loc));
+	}
+
 	// CREATE operations
 	if (oper === "CREATE" || oper === "WRITE") {
 		if (loc === "files/add" || 
+		    loc === "files/delete" ||
 		    loc === "files/create" ||
 		    loc === "files/upload/init" ||
 		    loc === "files/upload/chunk" ||
@@ -1466,8 +1599,9 @@ function match(packet) {
 		}
 	}
 
-	// READ operations
+	// READ operations (files/delete is matched so a READ gets a clear error)
 	return (loc === "files/summary" ||
+		loc === "files/delete" ||
 		loc === "files/dirs" ||
 		loc === "files/writable" ||
 		loc === "files/recent" ||
@@ -1477,9 +1611,34 @@ function match(packet) {
 		loc === "__files_probe");
 }
 
+function deleteLocationDirCode(location) {
+	if (location === "files/delete") return null;
+	if (location.indexOf("files/dir/") === 0 && /\/delete$/.test(location)) {
+		var parts = location.substr("files/dir/".length).split("/");
+		return decodeURIComponent(parts[0]);
+	}
+	return undefined;
+}
+
 function handle(ctx, client, packet) {
 	var location = String(packet.location || "");
 	var oper = String(packet.oper || "").toUpperCase();
+
+	// Delete a file from a whitelisted directory. Accepted as oper DELETE
+	// (preferred), REMOVE, CREATE or WRITE; never as a READ.
+	var deleteDirFromPath = deleteLocationDirCode(location);
+	if (deleteDirFromPath !== undefined) {
+		if (oper === "READ" || !oper) {
+			ctx.sendError(client, location, "files/delete requires oper DELETE (or WRITE)");
+			return;
+		}
+		var delData = packet.data || {};
+		ctx.sendResponse(client, "DELETE", location, deleteFile({
+			dirCode: deleteDirFromPath !== null ? deleteDirFromPath : delData.dirCode,
+			filename: delData.filename
+		}));
+		return;
+	}
 
 	// Handle CREATE/WRITE operations
 	if (oper === "CREATE" || oper === "WRITE") {
@@ -1613,7 +1772,9 @@ function handle(ctx, client, packet) {
 			createEndpoints: ["files/add", "files/create", "files/upload/init", "files/upload/chunk",
 			                 "files/upload/commit", "files/upload/abort", "files/dir/{code}/add",
 			                 "files/dir/{code}/create"],
-			note: "CREATE operations require oper='CREATE' and are limited to whitelisted directories. Upload commits are indexed with FileBase.add()."
+			deleteEndpoints: ["files/delete", "files/dir/{code}/delete"],
+			limits: { defaultMaxSize: MAX_UPLOAD_SIZE, maxChunkBytes: MAX_UPLOAD_CHUNK_BYTES },
+			note: "CREATE operations require oper='CREATE' and are limited to whitelisted directories. Upload commits are indexed with FileBase.add(). files/delete requires oper='DELETE' and removes the filebase entry and the file. Per-directory size caps and public URLs are in files/writable."
 		});
 		return;
 	}

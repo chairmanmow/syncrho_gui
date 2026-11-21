@@ -37,6 +37,11 @@
 
 load("event-timer.js");
 load("json-sock.js");
+/* Largest receivable line. Stock json-sock.js allows 128 KiB, which caps
+   FUTURE_API files/upload/chunk at ~90 KiB of base64 per round trip; 2 MiB
+   fits a 1 MiB decoded chunk (routes/files.js MAX_UPLOAD_CHUNK_BYTES) with
+   room for the JSON envelope. recvline() mallocs this much per call. */
+Socket.prototype.max_recv = 2 * 1024 * 1024;
 /* KEEPALIVE fork: my-json-db.js fixes the release-path UNSUBSCRIBE broadcast
    (stock notified a subscribe-time snapshot, so late joiners never heard
    leaves and dead sockets got writes) — required for reaped ghosts to
@@ -99,12 +104,26 @@ var KEEPALIVE_GRACE_MS = Number(argv[2]) > 0 ? Number(argv[2]) : 60000;
 var KEEPALIVE_SWEEP_MS = Math.min(15000, Math.max(1000, Math.floor(KEEPALIVE_GRACE_MS / 2)));
 var CHAT_DB_FILE = argv[4] ? String(argv[4]) : (system.data_dir + "chat.json");
 
+/* ORIGIN: which listener a client arrived on decides what sender identity
+   its chat writes may carry (mods/load/chat_origin.js, ctrl/chat_origins.ini,
+   re-read on change). Every chat write is appended to ORIGIN_LOG as one JSON
+   line: when, class, both addresses, name, host, operation, location, verdict.
+   [5] standalone bind address, [6] rules ini (jsexec testing only). */
+var ORIGIN_INI = argv[6] ? String(argv[6]) : (system.ctrl_dir + "chat_origins.ini");
+var ORIGIN_LOG = argv[4] ? String(argv[4]) + ".origin.log" : (system.data_dir + "chat_origin.log");
+/* the audit file is rotated once (to .1) when it passes this size */
+var ORIGIN_LOG_MAX = Number(argv[7]) > 0 ? Number(argv[7]) : 64 * 1024 * 1024;
+var ChatOrigin = load({}, system.mods_dir + "load/chat_origin.js");
+/* IDENTITY: who holds a name (mods/load/chat_identity.js, re-read on change;
+   registry data/chat_identity.json). [8] registry path (jsexec testing). */
+var IDENTITY_FILE = argv[8] ? String(argv[8]) : (system.data_dir + "chat_identity.json");
+
 /* Running from jsexec presumably... */
 if(js.global.server==undefined) {
 	load("sockdefs.js");
 	server={};
 	server.socket=new Socket(SOCK_STREAM, 'JSONDB');
-	server.socket.bind(Number(argv[3]) > 0 ? Number(argv[3]) : 10088,'127.0.0.1');
+	server.socket.bind(Number(argv[3]) > 0 ? Number(argv[3]) : 10088, argv[5] ? String(argv[5]) : '127.0.0.1');
 	server.socket.listen();
 }
 
@@ -223,7 +242,10 @@ service = new (function() {
 			}
 
 			/* log and initialize normal connections */
-			log(LOG_INFO,"<--" + client.descriptor + ": " + client.remote_ip_address + " connected");
+			/* ORIGIN: the accepted-on address names the client class */
+			client.origin = ChatOrigin.classify(client.local_ip_address, client.remote_ip_address, ORIGIN_INI);
+			log(LOG_INFO,"<--" + client.descriptor + ": " + client.remote_ip_address + " connected ("
+				+ client.origin.cls + " via " + client.local_ip_address + ")");
 			client.nonblocking = true;
 			client.id = client.descriptor;
 			/* KEEPALIVE: liveness bookkeeping */
@@ -358,7 +380,7 @@ chat = new (function() {
 		var dropped = pruneChatHistory(this.db, this.historyMax);
 		if (dropped > 0)
 			log(LOG_INFO, "chat history pruned: dropped " + dropped +
-				" entries (cap " + this.historyMax + " per channel)");
+				" entries (cap " + chatHistoryCapLabel(this.historyMax) + ")");
 		return dropped;
 	};
 	this.prune();
@@ -367,6 +389,41 @@ chat = new (function() {
 		if (Date.now() - this.lastPrune >= this.historyPruneMs)
 			this.prune();
 		this.db.cycle();
+		if (this.identity)
+			this.identity.cycle();
+	}
+	/* IDENTITY: the module is reloaded whenever its file changes; the
+	   registry lives in identityState so a reload never loses it */
+	this.identity = null;
+	this.identityAt = -1;
+	this.identityState = {};
+	this.getIdentity = function() {
+		var file = system.mods_dir + "load/chat_identity.js";
+		var stamp = file_exists(file) ? file_date(file) : -1;
+		if (stamp !== this.identityAt) {
+			this.identityAt = stamp;
+			this.identity = null;
+			if (stamp >= 0) {
+				try {
+					var scope = {};
+					load(scope, file);
+					this.identity = scope.ChatIdentity.create({
+						state: this.identityState,
+						registryPath: IDENTITY_FILE,
+						iniPath: ORIGIN_INI,
+						auditLogs: [ORIGIN_LOG + ".1", ORIGIN_LOG],
+						db: this.db,
+						clients: function() { return service.sockets; },
+						log: log
+					});
+					log(LOG_INFO, "chat identity: rules loaded from " + file);
+				} catch(e) {
+					log(LOG_WARNING, "chat identity: " + file + ": " + e + " (identity rules off until it loads)");
+					this.identity = null;
+				}
+			}
+		}
+		return this.identity;
 	}
 	this.process = function(client,packet) {
 		switch(packet.func.toUpperCase()) {
@@ -384,12 +441,88 @@ chat = new (function() {
 			this.unban(client,packet.ip);
 			break;
 		case "QUERY":
+			/* ORIGIN: a write whose sender host this connection may not use
+			   is refused here and never reaches the database or a subscriber */
+			if(!this.admit(client,packet))
+				break;
+			/* IDENTITY: badge/redirect a sender who doesn't hold the name,
+			   refuse reads of someone else's mailbox */
+			var identity = this.getIdentity();
+			if(identity) {
+				var verdict;
+				try {
+					verdict = identity.handle(client, packet);
+				} catch(e) {
+					log(LOG_WARNING, "chat identity: " + e + " (query passed through)");
+					verdict = { allow: true };
+				}
+				if(!verdict.allow) {
+					if(verdict.handled)	/* a command to the service nick: answered by PM, never stored */
+						break;
+					log(LOG_INFO, "chat identity: refused " + (client.origin ? client.origin.cls : "?") + " "
+						+ client.remote_ip_address + " " + packet.oper + " " + packet.location + ": " + verdict.reason);
+					error(client, "(chat) %s", verdict.reason);
+					break;
+				}
+			}
 			this.pushPrivate(packet);
 			this.db.query(client,packet);
 			break;
 		default:
 			error(client,"(chat) " + errors.UNKNOWN_FUNCTION,packet.func);
 			break;
+		}
+	}
+	/* ORIGIN: judge and record a chat write. Returns false when refused. */
+	this.admit = function(client,packet) {
+		var verdict;
+		try {
+			verdict = ChatOrigin.check(client.origin, packet, ORIGIN_INI);
+		} catch(e) {
+			log(LOG_WARNING, "chat origin: check failed, write admitted: " + e);
+			return true;
+		}
+		if(!verdict.sender)
+			return true;
+		if(verdict.origin && client.origin && verdict.origin.cls !== client.origin.cls) {
+			/* a [public_as] address sent a host outside its class: from here
+			   on this connection is an ordinary public client */
+			log(LOG_INFO, "chat origin: " + client.remote_ip_address + " (" + client.origin.cls + " via " + client.origin.via
+				+ ") sent host " + JSON.stringify(verdict.sender.host) + " as " + JSON.stringify(verdict.sender.name)
+				+ ": this connection is public from now on");
+			client.origin = verdict.origin;
+		}
+		this.audit(client, verdict);
+		if(verdict.allow)
+			return true;
+		log(LOG_WARNING, "chat origin: refused " + (client.origin ? client.origin.cls : "?") + " "
+			+ client.remote_ip_address + " name=" + JSON.stringify(verdict.sender.name)
+			+ " host=" + JSON.stringify(verdict.sender.host) + ": " + verdict.reason);
+		error(client, "(chat) %s", verdict.reason);
+		return false;
+	}
+	this.audit = function(client,verdict) {
+		try {
+			var o = client.origin || {};
+			if(file_exists(ORIGIN_LOG) && file_size(ORIGIN_LOG) >= ORIGIN_LOG_MAX) {
+				if(file_exists(ORIGIN_LOG + ".1"))
+					file_remove(ORIGIN_LOG + ".1");
+				file_rename(ORIGIN_LOG, ORIGIN_LOG + ".1");
+			}
+			var f = new File(ORIGIN_LOG);
+			if(!f.open("a"))
+				return;
+			f.writeln(JSON.stringify({
+				t: new Date().toISOString(),
+				cls: o.cls, via: o.via,
+				lip: client.local_ip_address, rip: client.remote_ip_address, rport: client.remote_port,
+				name: verdict.sender.name, host: verdict.sender.host,
+				oper: verdict.sender.oper, loc: verdict.sender.location,
+				ok: verdict.allow, reason: verdict.allow ? undefined : verdict.reason
+			}));
+			f.close();
+		} catch(e) {
+			log(LOG_WARNING, "chat origin: audit: " + e);
 		}
 	}
 	/* futureland: native push for chat (mods/load/chat_push.js). This only

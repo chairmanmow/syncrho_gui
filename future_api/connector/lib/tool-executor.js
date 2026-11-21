@@ -594,9 +594,10 @@ export class ToolExecutor {
 
       this.log(`Calling API: ${endpoint}`, Object.keys(data).length ? data : "(no params)");
 
-      // Make the API call
+      // Make the API call (tools default to READ; a tool sets _oper for
+      // CREATE/DELETE endpoints such as deleteFile)
       let result = await this.client.request({
-        oper: "READ",
+        oper: tool._oper || "READ",
         location: endpoint,
         data: Object.keys(data).length ? data : undefined
       });

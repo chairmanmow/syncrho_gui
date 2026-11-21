@@ -22,7 +22,8 @@
 //
 // Files, all in data/notify/:
 //   scan.json   { subs: { code: last message number scanned }, at }
-//   NNNN.json   { unread, entries: [ newest first, at most MAX_ENTRIES ] }
+//   NNNN.json   { unread, entries: [ newest first, at most MAX_ENTRIES ],
+//                 seen: { contentId: readAt, ... } (bounded read receipts) }
 //   entry       { id, type, t, read, actor, actor_ext, sub, num, thread,
 //                 subject, snippet, grp, area }
 // Read entries stay: they are the user's activity history.
@@ -36,12 +37,30 @@
 // (webv4 js/chat.js); nothing on the server sends chat-room notifications.
 // kinds and per-delivery defaults in PREF_KINDS below. `push` is native
 // push (mods/load/push_lib.js), sent only to devices the user enabled.
+//
+// Muting, who never notifies a user (see the "muting" section):
+//   personal   the terminal shell's people list (fshell_ts shell_prefs.json
+//              notifications.ignored): snoozed (hideChat false) or ignored
+//              (hideChat true). Either drops their notifications here, in the
+//              shell and on the site; social_lib.js edits the same list.
+//   board-wide data/notify/snoozed.json { entries: [ { handle, label, network,
+//              reason, by, added, until } ] }: nobody gets notifications from
+//              these people. The sysop sets them on the site; bots through
+//              FUTURE_API (mods/future_api/routes/snooze.js). `until` is a
+//              time_t, 0 = until lifted; expired entries drop on read.
+//   allow      a member's own overrides of board-wide snoozes, in their prefs
+//              file: `allow: [ { handle, label, added } ]`. An allowed person
+//              notifies that member again, board-wide snooze or not. Their
+//              own snoozed/ignored list still wins.
+// Journal entries from a muted actor are stored already read (history, never
+// a badge or a push) and left out of list() / unread() while the mute holds.
 
 var Notify = (function () {
     var DIR = system.data_dir + 'notify/';
     var SCAN = DIR + 'scan.json';
     var RUN_LOCK = DIR + 'indexer.lock';
     var MAX_ENTRIES = 500;
+    var MAX_SEEN = 2000;
     var BACKFILL_DAYS = 30;
     var SNIPPET_LEN = 140;
     var LOCK_WAIT_MS = 3000;
@@ -111,8 +130,33 @@ var Notify = (function () {
         for (var ck in CHAT_KINDS) {
             out.chat[ck] = chat && CHAT_MODES.indexOf(chat[ck]) !== -1 ? chat[ck] : legacyChatMode(saved, ck);
         }
+        /* Board-wide snoozes this member lifted for themselves (setAllowed). */
+        out.allow = [];
+        (Array.isArray(saved.allow) ? saved.allow : []).forEach(function (a) {
+            var key = a && typeof a === 'object' ? handleKey(a.handle || a.label) : '';
+            if (key.length && out.allow.length < 200) out.allow.push({ handle: key, label: cleanHandle(a.label || a.handle), network: '', added: parseInt(a.added, 10) || 0 });
+        });
         return out;
     }
+
+    /* Lift (on) or restore (off) a board-wide snooze for user n alone. */
+    function setAllowed(n, handle, on) {
+        var key = handleKey(handle);
+        if (!(n > 0) || !key.length) return { ok: false, error: 'name_required' };
+        var next = prefs(n), at = -1, i;
+        for (i = 0; i < next.allow.length; i++) if (next.allow[i].handle === key) { at = i; break; }
+        if (on === false) {
+            if (at < 0) return { ok: true, status: 'not-listed' };
+            next.allow.splice(at, 1);
+        } else {
+            if (at >= 0) return { ok: true, status: 'already' };
+            if (next.allow.length >= 200) return { ok: false, error: 'list_full' };
+            next.allow.push({ handle: key, label: cleanHandle(handle), network: '', added: time() });
+        }
+        if (!writeJson(prefsPath(n), next)) return { ok: false, error: 'write_failed' };
+        return { ok: true, status: on === false ? 'restored' : 'allowed', allow: next.allow };
+    }
+    function allowList(n) { return n > 0 ? prefs(n).allow : []; }
 
     /* Change some preferences ({ toast: { chat_mrc: false } }); returns all. */
     function setPrefs(n, patch) {
@@ -187,33 +231,212 @@ var Notify = (function () {
 
     function load_(n) { return readJson(userPath(n)) || { unread: 0, entries: [] }; }
 
+    /* ---- muting ---- */
+
+    var PEOPLE_PATH = system.mods_dir + 'fshell_ts/data/prefs/shell_prefs.json';
+    var GLOBAL_SNOOZE = DIR + 'snoozed.json';
+    var GLOBAL_LOCK = GLOBAL_SNOOZE + '.lock';
+    var GLOBAL_MAX = 500;
+    var NETWORKS = ['', 'local', 'mrc', 'irc', 'ddial'];
+
+    function cleanHandle(v) {
+        return String(v === undefined || v === null ? '' : v).replace(/[\x00-\x1f\x7f]/g, '').replace(/^\s+|\s+$/g, '').substr(0, 60);
+    }
+    function handleKey(v) { return cleanHandle(v).toLowerCase(); }
+    /* '' = everywhere; chat networks as the shell names them. */
+    function netKey(v) {
+        v = String(v || '').toLowerCase();
+        return NETWORKS.indexOf(v) > 0 ? v : '';
+    }
+
+    /* The user's snoozed and ignored people, as the shell stores them. */
+    function personalMutes(n) {
+        if (!(n > 0)) return [];
+        var data = readJson(PEOPLE_PATH);
+        var entry = data && data.users && data.users['user-' + n];
+        var list = entry && entry.notifications && Array.isArray(entry.notifications.ignored) ? entry.notifications.ignored : [];
+        var out = [];
+        list.forEach(function (e) {
+            if (!e || typeof e !== 'object') return;
+            var key = handleKey(e.handle || e.label);
+            if (!key.length) return;
+            out.push({ handle: key, label: cleanHandle(e.label || e.handle), network: netKey(e.network),
+                tier: e.hideChat === false ? 'snoozed' : 'ignored', added: parseInt(e.added, 10) || 0 });
+        });
+        return out;
+    }
+
+    /* Board-wide snoozes still in force (expired ones are dropped here). */
+    function globalSnoozeList() {
+        var data = readJson(GLOBAL_SNOOZE) || {};
+        var list = Array.isArray(data.entries) ? data.entries : [];
+        var now = time(), out = [];
+        list.forEach(function (e) {
+            if (!e || typeof e !== 'object') return;
+            var key = handleKey(e.handle || e.label);
+            if (!key.length) return;
+            var until = parseInt(e.until, 10) || 0;
+            if (until && until <= now) return;
+            out.push({ handle: key, label: cleanHandle(e.label || e.handle), network: netKey(e.network),
+                reason: String(e.reason || '').substr(0, 200), by: cleanHandle(e.by),
+                added: parseInt(e.added, 10) || 0, until: until });
+        });
+        return out;
+    }
+
+    /* Snooze `handle` for everyone (opts.on !== false) or lift it (opts.on === false).
+       opts: { on, network, reason, by, until (time_t; 0 = until lifted) }.
+       Returns { ok, status: 'added'|'updated'|'removed'|'not-listed', entry? } or { ok: false, error }. */
+    function setGlobalSnoozed(handle, opts) {
+        opts = opts || {};
+        var key = handleKey(handle);
+        if (!key.length) return { ok: false, error: 'name_required' };
+        var net = netKey(opts.network);
+        var result = { ok: false, error: 'busy' };
+        withLock(GLOBAL_LOCK, LOCK_WAIT_MS, 10, function () {
+            var list = globalSnoozeList(), now = time(), i, at = -1;
+            for (i = 0; i < list.length; i++) if (list[i].handle === key && list[i].network === net) { at = i; break; }
+            if (opts.on === false) {
+                if (at < 0) { result = { ok: true, status: 'not-listed' }; return; }
+                list.splice(at, 1);
+                result = writeJson(GLOBAL_SNOOZE, { entries: list, updated: now })
+                    ? { ok: true, status: 'removed' } : { ok: false, error: 'write_failed' };
+                return;
+            }
+            var until = parseInt(opts.until, 10) || 0;
+            if (until && until <= now) { result = { ok: false, error: 'until_in_past' }; return; }
+            if (at < 0 && list.length >= GLOBAL_MAX) { result = { ok: false, error: 'list_full' }; return; }
+            var e = { handle: key, label: cleanHandle(handle), network: net,
+                reason: String(opts.reason || '').replace(/[\x00-\x1f\x7f]/g, ' ').substr(0, 200),
+                by: cleanHandle(opts.by), added: at >= 0 ? list[at].added : now, until: until };
+            if (at >= 0) list[at] = e; else list.push(e);
+            result = writeJson(GLOBAL_SNOOZE, { entries: list, updated: now })
+                ? { ok: true, status: at >= 0 ? 'updated' : 'added', entry: e } : { ok: false, error: 'write_failed' };
+        });
+        return result;
+    }
+
+    function matchList(list, key, network) {
+        for (var i = 0; i < list.length; i++) {
+            if (list[i].handle === key && (list[i].network === '' || list[i].network === network)) return list[i];
+        }
+        return null;
+    }
+
+    /* Whether user n hears from `handle` on `network` ('local', a chat network,
+       or '' for a networked forum poster). { snoozed, scope: 'snoozed'|'ignored'|'global'|'', entry? } */
+    function isSnoozed(n, handle, network) {
+        var key = handleKey(handle);
+        if (!key.length) return { snoozed: false, scope: '' };
+        var net = netKey(network);
+        var p = matchList(personalMutes(n), key, net);
+        if (p) return { snoozed: true, scope: p.tier, entry: p };
+        var g = matchList(globalSnoozeList(), key, net);
+        if (g) {
+            if (matchList(allowList(n), key, net)) return { snoozed: false, scope: '', global: g, allowed: true };
+            return { snoozed: true, scope: 'global', entry: g };
+        }
+        return { snoozed: false, scope: '' };
+    }
+
+    /* A test for journal entries user n should not hear about, or null when
+       nothing is muted. A poster with an account here is 'local'; one from
+       another board only matches an everywhere ('') entry, since a chat-
+       network or local snooze names a different person. */
+    function muter(n) {
+        var personal = personalMutes(n), global = globalSnoozeList();
+        if (!personal.length && !global.length) return null;
+        var allow = global.length ? allowList(n) : [];
+        return function (e) {
+            if (!e || !e.actor || e.actor === 'Anonymous') return false;
+            var key = handleKey(e.actor);
+            var net = (e.actor_ext > 0 || !e.actor_net) ? 'local' : 'remote';
+            if (matchList(personal, key, net)) return true;
+            return !!(matchList(global, key, net) && !matchList(allow, key, net));
+        };
+    }
+
+    /* Changes whenever a mute list that affects user n may have: for watchers
+       that otherwise only look at the journal file. */
+    function muteStamp(n) {
+        return Math.max(file_date(PEOPLE_PATH) || 0, file_date(GLOBAL_SNOOZE) || 0, file_date(prefsPath(n)) || 0);
+    }
+
     /* ---- reading ---- */
 
-    function unread(n) { return load_(n).unread || 0; }
+    function unread(n) {
+        var data = load_(n), mute = muter(n);
+        if (!mute) return data.unread || 0;
+        return data.entries.filter(function (e) { return !e.read && !mute(e); }).length;
+    }
 
     /* Page of entries: opts { filter: 'unread'|'read'|'all', offset, limit }. */
     function list(n, opts) {
         opts = opts || {};
-        var data = load_(n), filter = opts.filter || 'all';
+        syncMailRead(n);
+        var data = load_(n), filter = opts.filter || 'all', mute = muter(n), unreadCount = 0;
         var all = data.entries.filter(function (e) {
+            if (mute && mute(e)) return false;
+            if (!e.read) unreadCount++;
             return filter === 'unread' ? !e.read : filter === 'read' ? !!e.read : true;
         });
         var offset = Math.max(0, opts.offset | 0), limit = Math.max(1, Math.min(100, opts.limit || 30));
-        return { unread: data.unread || 0, total: all.length, entries: all.slice(offset, offset + limit) };
+        return { unread: unreadCount, total: all.length, entries: all.slice(offset, offset + limit) };
     }
 
     /* Mark entries read; ids is an array of entry ids, or 'all'. */
     function markRead(n, ids) {
         var want = {};
         if (ids !== 'all') (ids || []).forEach(function (id) { want[id] = true; });
-        var data = updateUser(n, function (d) {
+        updateUser(n, function (d) {
             var changed = false;
             d.entries.forEach(function (e) {
                 if (!e.read && (ids === 'all' || want[e.id])) { e.read = true; changed = true; }
             });
             return changed;
         });
-        return data ? data.unread : unread(n);
+        return unread(n);
+    }
+
+    /* Exact content read receipts also cover a message read before the next
+       indexer run creates its notification. Keep these bounded like the feed. */
+    function markSeen(n, ids) {
+        var want = {};
+        (ids || []).forEach(function (id) { if (typeof id === 'string') want[id] = true; });
+        updateUser(n, function (d) {
+            var changed = false;
+            var seen = d.seen || {};
+            Object.keys(want).forEach(function (id) {
+                if (!Object.prototype.hasOwnProperty.call(seen, id)) {
+                    seen[id] = time();
+                    changed = true;
+                }
+            });
+            d.entries.forEach(function (e) {
+                if (!e.read && want[e.id]) { e.read = true; changed = true; }
+            });
+            if (!changed) return false;
+            var keys = Object.keys(seen).sort(function (a, b) { return seen[b] - seen[a]; });
+            keys.slice(MAX_SEEN).forEach(function (id) { delete seen[id]; });
+            d.seen = seen;
+        });
+        return unread(n);
+    }
+
+    /* Mail may also have been read in the terminal or another client. */
+    function syncMailRead(n) {
+        var pending = load_(n).entries.filter(function (e) { return !e.read && e.type === 'mail'; });
+        if (!pending.length) return;
+        var mb = new MsgBase('mail');
+        if (!mb.open()) return;
+        var ids = [];
+        try {
+            pending.forEach(function (e) {
+                var h = mb.get_msg_header(false, e.num, false);
+                if (h && parseInt(h.to_ext, 10) === n && (h.attr & (MSG_READ | MSG_DELETE))) ids.push(e.id);
+            });
+        } finally { mb.close(); }
+        if (ids.length) markSeen(n, ids);
     }
 
     /* Add entries (any type); duplicates by id are skipped. */
@@ -224,6 +447,12 @@ var Notify = (function () {
             d.entries.forEach(function (e) { have[e.id] = true; });
             var fresh = entries.filter(function (e) { return !have[e.id]; });
             if (!fresh.length) return false;
+            var mute = muter(n);
+            fresh.forEach(function (e) {
+                if (d.seen && Object.prototype.hasOwnProperty.call(d.seen, e.id)) e.read = true;
+                /* History only: a muted person never raises the badge or pushes. */
+                if (mute && mute(e)) e.read = true;
+            });
             d.entries = fresh.concat(d.entries);
             d.entries.sort(function (a, b) { return b.t - a.t; });
             pushEntries(n, fresh);
@@ -249,6 +478,7 @@ var Notify = (function () {
                 profiles = (typeof AvatarProfiles !== 'undefined' && AvatarProfiles) || js.global.AvatarProfiles || null;
             } catch (_profilesLoad) { profiles = null; }
             fresh.forEach(function (e) {
+                if (e.read) return;
                 if (e.t < time() - 3600) return;
                 if (e.type === 'mail') return;   /* the telegram already pushes new mail */
                 /* The poster's avatar for the notification icon (local, or
@@ -267,7 +497,9 @@ var Notify = (function () {
                 Push.enqueue(n, 'forum', {
                     title: e.actor + (e.type === 'reply' ? ' replied to your message' : ' posted to you'),
                     body: '\u201c' + subject + '\u201d' + (e.snippet ? ' \u2014 ' + e.snippet : ''),
-                    url: './?page=002-forum.xjs&sub=' + encodeURIComponent(e.sub) + '&thread=' + e.thread + '#' + e.num,
+                    /* By message number: the forum page resolves it to its own
+                       (subject-grouped) thread key, which need not equal thread_id. */
+                    url: './?page=002-forum.xjs&sub=' + encodeURIComponent(e.sub) + '&message=' + e.num + '#' + e.num,
                     tag: 'forum:' + e.id,
                     avatar: avatar
                 });
@@ -447,7 +679,7 @@ var Notify = (function () {
                     id: 'mail:' + h.number,
                     type: 'mail',
                     t: h.when_written_time || e.time,
-                    read: false,
+                    read: !!(h.attr & MSG_READ),
                     actor: (h.attr & MSG_ANONYMOUS) ? 'Anonymous' : h.from,
                     actor_ext: (!(h.attr & MSG_ANONYMOUS) && poster) ? poster : 0,
                     actor_net: (!(h.attr & MSG_ANONYMOUS) && h.from_net_addr) ? String(h.from_net_addr) : '',
@@ -512,9 +744,17 @@ var Notify = (function () {
         chatKinds: CHAT_KINDS,
         prefs: prefs,
         setPrefs: setPrefs,
+        personalMutes: personalMutes,
+        globalSnoozeList: globalSnoozeList,
+        setGlobalSnoozed: setGlobalSnoozed,
+        isSnoozed: isSnoozed,
+        allowList: allowList,
+        setAllowed: setAllowed,
+        muteStamp: muteStamp,
         unread: unread,
         list: list,
         markRead: markRead,
+        markSeen: markSeen,
         add: add,
         indexAll: indexAll,
         indexSub: indexSub
@@ -524,3 +764,7 @@ var Notify = (function () {
 /* load({}, ...) callers: a top-level var doesn't reliably land on a private
    scope, a function does (same as social_lib.js's getSocial). */
 function getNotify() { return Notify; }
+
+/* load({}, file) hands back the value of the last statement; a function
+   declaration yields undefined, so end on the scope itself (as social_lib.js). */
+this;

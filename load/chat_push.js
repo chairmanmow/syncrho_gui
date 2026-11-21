@@ -104,7 +104,7 @@ var ChatPush = (function () {
 
     /* The room rules for one message, shared by Avatar Chat and bridges.
        inRoom(n, alias) says whether that user counts as in this room. */
-    function roomMessage(room, label, msg, url, inRoom) {
+    function roomMessage(room, label, msg, url, inRoom, network) {
         var users = deviceUsers();
         if (!users.length) return;
         var from = String(msg.nick && msg.nick.name || 'Someone');
@@ -118,6 +118,8 @@ var ChatPush = (function () {
             if (n === sender) continue;
             var alias = system.username(n);
             if (!alias || isAround(n)) continue;
+            /* Snoozed or ignored by them, or snoozed board-wide: nothing. */
+            if (Notify.isSnoozed(n, from, network || 'local').snoozed) continue;
             var prefs = Notify.prefs(n);
             if (prefs.push.chat_mention && mentions(text, alias)) {
                 Push.enqueue(n, 'chat_mention', { title: from + ' mentioned you in ' + label, body: plain(msg), url: url, tag: tag, avatar: avatar });
@@ -141,6 +143,7 @@ var ChatPush = (function () {
         var to = system.matchuser(String(msg.private.to.name));
         if (!to || system.matchuser(String(msg.nick && msg.nick.name || '')) === to) return;
         var from = String(msg.nick && msg.nick.name || 'Someone');
+        if (Notify.isSnoozed(to, from, 'local').snoozed) return;
         Push.enqueue(to, 'chat_private', {
             title: from + ' sent you a private message',
             body: plain(msg),
@@ -165,7 +168,7 @@ var ChatPush = (function () {
         var joined = ctx && ctx.db && ctx.db.data && ctx.db.data.web_rooms || {};
         roomMessage(room, '#' + room, msg, './?page=001-chat.xjs&channel=' + encodeURIComponent(room), function (n, alias) {
             return room.toLowerCase() === 'main' || !!(joined[alias] && joined[alias][room.toUpperCase()]);
-        });
+        }, 'local');
     }
 
     /* MRC / IRC / DDial room message, for when a bridge reports one; only
@@ -179,7 +182,7 @@ var ChatPush = (function () {
         (members || []).forEach(function (a) { on[String(a).toLowerCase()] = true; });
         roomMessage(net + ':' + room, label + ' ' + room, msg, './?page=001-chat.xjs&channel=' + encodeURIComponent(net), function (n, alias) {
             return !!on[alias.toLowerCase()];
-        });
+        }, net);
     }
 
     return { onWrite: onWrite, onBridge: onBridge };

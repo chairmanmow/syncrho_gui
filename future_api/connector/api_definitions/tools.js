@@ -683,7 +683,7 @@ export const TOOLS = [
     type: "function",
     function: {
       name: "initFileUpload",
-      description: "Start a staged file upload into a whitelisted Synchronet file directory. Use before sending file chunks. Returns an uploadId and chunk/size limits.",
+      description: "Start a staged file upload into a whitelisted Synchronet file directory. Use before sending file chunks. Returns an uploadId, the chunk/size limits for that directory (16 MiB default, 64 MiB for media_staging; 1 MiB decoded per chunk) and, for media_staging, the public URL the file will have once committed.",
       parameters: {
         type: "object",
         properties: {
@@ -810,6 +810,32 @@ export const TOOLS = [
     _pathParams: [],
     _dataParams: ["uploadId"],
     _humanHint: "Confirm that the staged upload was canceled."
+  },
+  {
+    type: "function",
+    function: {
+      name: "deleteFile",
+      description: "Delete a file from a whitelisted Synchronet file directory: removes the filebase entry and the file on disk (an orphan file with no entry is removed too). Meant for cleaning up the media_staging area after a post has been picked up. Send with oper DELETE, not READ.",
+      parameters: {
+        type: "object",
+        properties: {
+          dirCode: {
+            type: "string",
+            description: "Whitelisted file directory code, e.g. media_staging."
+          },
+          filename: {
+            type: "string",
+            description: "Filename within the directory, without any path separators."
+          }
+        },
+        required: ["dirCode", "filename"]
+      }
+    },
+    _endpoint: "files/delete",
+    _oper: "DELETE",
+    _pathParams: [],
+    _dataParams: ["dirCode", "filename"],
+    _humanHint: "Confirm whether the file was removed from the filebase and from disk."
   },
 
   // ===========================================================================

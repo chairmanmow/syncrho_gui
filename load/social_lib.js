@@ -451,8 +451,12 @@ var Social = (function () {
 		return data;
 	}
 
-	/* The terminal shell's per-user ignore list: [{handle, label, network, hideChat, added}].
-	   Sharing it means ignoring someone on the web silences them on the BBS too. */
+	/* The terminal shell's per-user people list: [{handle, label, network, hideChat, added, tier}].
+	   Sharing it means a choice made on the web holds on the BBS too. Two tiers
+	   live in the one list (fshell_ts people_settings.ts tierOf):
+	     snoozed  hideChat false: no notifications from them (bell, push, chat
+	              pop-ups, here and in the shell); their messages still show.
+	     ignored  hideChat true: snoozed, and their chat lines are hidden. */
 	function ignoreList(number) {
 		var n = userNumber(number);
 		var entry = n ? readShellPrefs().users['user-' + n] : null;
@@ -462,52 +466,86 @@ var Social = (function () {
 		for (i = 0; i < list.length; i++) {
 			e = list[i];
 			if (!e || typeof e !== 'object' || !handleKey(e.handle || e.label).length) continue;
-			out.push({ handle: handleKey(e.handle || e.label), label: String(e.label || e.handle), network: String(e.network || ''), hideChat: e.hideChat !== false, added: toNumber(e.added, 0) });
+			out.push({ handle: handleKey(e.handle || e.label), label: String(e.label || e.handle), network: String(e.network || ''), hideChat: e.hideChat !== false, tier: e.hideChat !== false ? 'ignored' : 'snoozed', added: toNumber(e.added, 0) });
 		}
 		return out;
 	}
 
-	function isIgnored(number, handle, network) {
+	/* The list entry that applies to `handle` on `network` ('' entries apply everywhere), or null. */
+	function personEntry(number, handle, network) {
 		var list = ignoreList(number);
 		var key = handleKey(handle);
 		var i;
 		for (i = 0; i < list.length; i++) {
-			if (list[i].handle === key && (list[i].network === '' || list[i].network === String(network || ''))) return true;
+			if (list[i].handle === key && (list[i].network === '' || list[i].network === String(network || ''))) return list[i];
 		}
-		return false;
+		return null;
 	}
 
-	/* Add (on) or drop (off) `handle` on `network` ('' = everywhere) for user `number`. */
-	function setIgnored(number, handle, network, on) {
+	/* 'ignored', 'snoozed' or '' for `handle` on `network`. */
+	function personTier(number, handle, network) {
+		var e = personEntry(number, handle, network);
+		return e ? e.tier : '';
+	}
+
+	/* Hidden in chat (the ignored tier only; a snoozed person still shows). */
+	function isIgnored(number, handle, network) {
+		return personTier(number, handle, network) === 'ignored';
+	}
+
+	/* Snoozed or ignored: no notifications from them. */
+	function isMuted(number, handle, network) {
+		return personTier(number, handle, network) !== '';
+	}
+
+	/* Put `handle` on `network` ('' = everywhere) in a tier for user `number`:
+	   'ignored', 'snoozed', or 'none' (drop every entry that applies there). */
+	function setPerson(number, handle, network, tier) {
 		var n = userNumber(number);
 		var key = handleKey(handle);
 		var net = String(network || '');
 		if (!n || !key.length) return fail('no-such-user');
+		if (tier !== 'ignored' && tier !== 'snoozed' && tier !== 'none') return fail('bad-tier');
 		return withLock(shellPrefsPath, function () {
 			var data = readShellPrefs();
 			var entry = data.users['user-' + n];
-			var list, i, changed = false;
+			var list, i, e, enet, changed = false, found = false;
 			if (!entry || typeof entry !== 'object') entry = { version: 7, updated: 0, notifications: {} };
 			if (!entry.notifications || typeof entry.notifications !== 'object') entry.notifications = {};
 			if (Object.prototype.toString.call(entry.notifications.ignored) !== '[object Array]') entry.notifications.ignored = [];
 			list = entry.notifications.ignored;
 			for (i = list.length - 1; i >= 0; i--) {
-				if (list[i] && handleKey(list[i].handle || list[i].label) === key && (on ? String(list[i].network || '') === net : (String(list[i].network || '') === net || String(list[i].network || '') === ''))) {
-					if (!on) { list.splice(i, 1); changed = true; }
-					else return { ok: true, status: 'already' };
+				e = list[i];
+				if (!e || handleKey(e.handle || e.label) !== key) continue;
+				enet = String(e.network || '');
+				if (tier === 'none') {
+					if (enet === net || enet === '') { list.splice(i, 1); changed = true; }
+				} else if (enet === net) {
+					found = true;
+					if ((e.hideChat !== false) !== (tier === 'ignored')) { e.hideChat = tier === 'ignored'; changed = true; }
 				}
 			}
-			if (on) {
+			if (tier !== 'none' && !found) {
 				if (list.length >= 200) return fail('list-full');
-				list.push({ handle: key, label: cleanText(handle, 60, false), network: net, hideChat: true, added: nowMs() });
+				list.push({ handle: key, label: cleanText(handle, 60, false), network: net, hideChat: tier === 'ignored', added: nowMs() });
 				changed = true;
 			}
-			if (!changed) return { ok: true, status: 'not-ignored' };
+			if (!changed) return { ok: true, status: tier === 'none' ? 'not-listed' : 'already', tier: tier === 'none' ? '' : tier };
 			entry.updated = nowMs();
 			data.users['user-' + n] = entry;
 			writeJsonAtomic(shellPrefsPath, data);
-			return { ok: true, status: on ? 'ignored' : 'unignored' };
+			return { ok: true, status: tier === 'none' ? 'removed' : tier, tier: tier === 'none' ? '' : tier };
 		});
+	}
+
+	/* Add (on) or drop (off) `handle` on `network` ('' = everywhere) for user `number`. */
+	function setIgnored(number, handle, network, on) {
+		return setPerson(number, handle, network, on ? 'ignored' : 'none');
+	}
+
+	/* Snooze (on) or unsnooze (off); unsnoozing drops the entry whatever its tier. */
+	function setSnoozed(number, handle, network, on) {
+		return setPerson(number, handle, network, on ? 'snoozed' : 'none');
 	}
 
 	/* A chat handle seen on `network` -> local user number, or 0.
@@ -1433,6 +1471,40 @@ var Social = (function () {
 	}
 
 	/* Sysops, plus anyone matching moderatorArs (default: FLAG1 M). */
+	/* Owner of a picture = its uploader (file.from naming the account or one
+	   of its linked handles). A filename credit alone is not ownership. */
+	function ownsPicture(dirCode, name, number) {
+		var code = String(dirCode || '').toLowerCase();
+		var fb = null, file = null;
+		if (!(number > 0) || creationKind(code) !== 'image' || !creationPath(code, name)) return false;
+		try {
+			fb = new FileBase(code);
+			if (!fb.open()) return false;
+			file = fb.get(String(name));
+		} catch (e) { file = null; } finally { try { if (fb) fb.close(); } catch (e2) { } }
+		return !!(file && nameMeansAccount(file.from, number, handlesForAccount(number)));
+	}
+
+	/* Take a picture out of its file area and off disk: its uploader, or a
+	   sysop (the caller says which; the web passes user.is_sysop). Pictures
+	   only (the *imgs dirs of the creation libraries). */
+	function deletePicture(dirCode, name, number, isSysop) {
+		var code = String(dirCode || '').toLowerCase();
+		var clean = String(name || '');
+		var fb = null, ok = false;
+		if (!(number > 0)) return fail('login-required');
+		if (creationKind(code) !== 'image') return fail('not-a-picture');
+		if (!creationPath(code, clean)) return fail('no-such-file');
+		if (!isSysop && !ownsPicture(code, clean, number)) return fail('forbidden');
+		try {
+			fb = new FileBase(code);
+			if (!fb.open()) return fail('file-base-unavailable');
+			ok = fb.remove(clean, true);
+		} catch (e) { ok = false; } finally { try { if (fb) fb.close(); } catch (e2) { } }
+		if (!ok) return fail('remove-failed');
+		return { ok: true, dir: code, name: clean };
+	}
+
 	function canModerate() {
 		var data = readNsfw();
 		try {
@@ -1716,7 +1788,7 @@ var Social = (function () {
 	/* Every readable post by the account, newest first, as {sub, number, at}.
 	   One get_index() pass per sub (the whole board takes tens of ms), then a
 	   header read per CRC hit to confirm the name. */
-	function forumMatches(number, viewer) {
+	function forumMatches(number, viewer, canReadSub) {
 		var names = forumNames(number);
 		var out = [];
 		var code, s, mb, idx, i, hits, h, header, ownPage;
@@ -1725,6 +1797,7 @@ var Social = (function () {
 			if (!msg_area.sub.hasOwnProperty(code)) continue;
 			s = msg_area.sub[code];
 			if (forumSkipSub(code, s)) continue;
+			if (typeof canReadSub === 'function' && !canReadSub(code)) continue;
 			try { if (!s.can_read) continue; } catch (e) { continue; }
 			hits = [];
 			try {
@@ -1816,7 +1889,9 @@ var Social = (function () {
 		var result = { total: 0, page: page, per: per, pages: 0, items: [], hiddenAnsi: 0 };
 		var all, slice, bySub, i, code, mb, header, j, kept;
 		if (!n || !account(n)) return result;
-		all = forumMatches(n, viewer);
+		// Optional caller policy (e.g. the website's guest network allowlist).
+		// Apply before counting/paging, leaving terminal callers unchanged.
+		all = forumMatches(n, viewer, o.canReadSub);
 		/* opts.hideAnsi: leave out posts tagged [ANSI] in the subject (ads and
 		   art drops), so a profile shows what they actually wrote. */
 		if (o.hideAnsi) {
@@ -1969,8 +2044,13 @@ var Social = (function () {
 		clearPlaceholder: clearPlaceholder,
 		linkHandle: linkHandle,
 		ignoreList: ignoreList,
+		personEntry: personEntry,
+		personTier: personTier,
 		isIgnored: isIgnored,
+		isMuted: isMuted,
+		setPerson: setPerson,
 		setIgnored: setIgnored,
+		setSnoozed: setSnoozed,
 		// friends
 		friendsOf: friendsOf,
 		friendList: friendList,
@@ -1996,6 +2076,8 @@ var Social = (function () {
 		// creations + neighbours
 		creations: creations,
 		creationPath: creationPath,
+		ownsPicture: ownsPicture,
+		deletePicture: deletePicture,
 		handlesForAccount: handlesForAccount,
 		trackMeta: trackMeta,
 		nsfwInfo: nsfwInfo,
